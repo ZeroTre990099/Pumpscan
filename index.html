@@ -30,6 +30,15 @@ input{width:100%;background:#0e1117;color:#e6e6e6;border:1px solid #333b49;borde
 .g{color:#6fdc8c}.b{color:#ff8389}
 summary{padding:6px 0}
 a{color:#6cb6ff;display:inline-block;padding:8px 16px 8px 0}
+button{transition:transform .15s,background .25s}button:active{transform:scale(.95)}
+.new{animation:in .45s ease-out both}
+@keyframes in{from{opacity:0;transform:translateY(16px)}}
+.badge.WATCH{animation:glow 1.8s ease-in-out infinite}
+@keyframes glow{50%{text-shadow:0 0 12px #6fdc8c}}
+#status::after{content:"";display:inline-block;width:6px;height:6px;margin-left:8px;border-radius:50%;background:#6cb6ff;animation:beat 1.4s infinite}
+@keyframes beat{50%{opacity:.2;transform:scale(1.6)}}
+details[open]>:not(summary){animation:in .3s ease-out both}
+@media (prefers-reduced-motion:reduce){*,*::after{animation:none!important;transition:none!important}}
 </style></head><body>
 <header><h1>Pump Scan</h1><div id="status">Connecting...</div>
 <nav><button id="all" class="on">All coins</button><button id="watch">WATCH</button><button id="pump">Pumping</button><button id="trades">My trades</button><button id="calc">Profit</button></nav></header>
@@ -178,6 +187,7 @@ function calc(){
   $("cOut").textContent=p?`You get back $${p.back.toFixed(2)} · ${p.gain>=0?"profit +":"loss -"}$${Math.abs(p.gain).toFixed(2)} (${p.pct.toFixed(1)}%)`:"Enter numbers above zero.";
   $("cOut").className="big "+(p&&p.gain>=0?"g":"b");
 }
+const shown=new Set(); // animate each card only once
 function status(){$("status").textContent=`${online?"🟢 Live":"🔴 Offline"} · New ${seen} · Checked ${checked} · Skipped ${skipped}`}
 function render(){
   let rows=results;
@@ -185,6 +195,7 @@ function render(){
   // pumping: only prices refreshed in the last 2 minutes
   if(filter==="pump")rows=results.filter(r=>Date.now()-r.fresh<120000&&r.change>0&&r.buys+r.sells>=20).sort((a,b)=>b.change-a.change);
   const cards=filter==="trades"?trades.map(tradeCard):rows.map(card);
+  if(filter!=="trades")rows.forEach((r,i)=>{if(!shown.has(r.mint)){shown.add(r.mint);cards[i].classList.add("new")}});
   $("list").replaceChildren(...(cards.length?cards:[el("p",filter==="trades"?"Tap 'Track my buy' on a coin to add it.":"No results yet.","note")]));
   status();
 }
