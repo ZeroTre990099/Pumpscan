@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Pump Scan">
+<meta name="theme-color" content="#0e1117">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.json">
+<title>Pump Scan</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0e1117;color:#e6e6e6;font:15px -apple-system,sans-serif;padding:env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom))}
+header{position:sticky;top:0;background:#0e1117;padding:12px 0}
+h1{margin:0 0 4px;font-size:22px}
+#status,.note,small{color:#8b929e;font-size:13px}
+nav{display:flex;gap:8px;margin-top:10px}
+button{flex:1;background:#1c212b;color:#e6e6e6;border:0;border-radius:10px;padding:11px;font-size:14px}
+button.on{background:#2f6fed}
+nav button{padding:11px 2px;font-size:13px}
+label{display:block;margin:10px 0 4px;font-size:14px}
+input{width:100%;background:#0e1117;color:#e6e6e6;border:1px solid #333b49;border-radius:10px;padding:11px;font-size:16px}
+.act{width:100%;margin-top:8px}.big{font-size:20px;font-weight:700;margin-top:12px}
+.card{background:#161b24;border-radius:14px;padding:14px;margin-bottom:10px;overflow-wrap:anywhere}
+.top{display:flex;justify-content:space-between;gap:10px}
+.WATCH{color:#6fdc8c}.RISKY{color:#f1c21b}.HIGH{color:#ff6b6b}.UNKNOWN{color:#8b929e}
+.badge{font-weight:700;text-align:right;white-space:nowrap}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:10px 0;font-size:14px}
+.g{color:#6fdc8c}.b{color:#ff8389}
+summary{padding:6px 0}
+a{color:#6cb6ff;display:inline-block;padding:8px 16px 8px 0}
+</style></head><body>
+<header><h1>Pump Scan</h1><div id="status">Connecting...</div>
+<nav><button id="all" class="on">All coins</button><button id="watch">WATCH</button><button id="pump">Pumping</button><button id="trades">My trades</button><button id="calc">Profit</button></nav></header>
+<main id="list"></main>
+<section id="calcbox" class="card" hidden>
+<b>Profit calculator</b>
+<label>Money you put in ($)<input id="cAmt" type="number" inputmode="decimal" value="20"></label>
+<label>Market cap when you buy ($)<input id="cBuy" type="number" inputmode="decimal" value="10000"></label>
+<label>Market cap when you sell ($)<input id="cSell" type="number" inputmode="decimal" value="20000"></label>
+<label>Fees + slippage on each side (%)<input id="cFee" type="number" inputmode="decimal" value="3"></label>
+<div id="cOut" class="big"></div>
+<small>An example, not a forecast. Real fees and slippage can be much higher, and you can lose all the money you put in.</small>
+</section>
+<p class="note">Keep the app open: iPhone pauses it in the background. First results take about 3 minutes. WATCH is not a buy signal. Most new meme coins lose nearly all value. This app never asks for your wallet or private key.</p>
+<script>
+const WAIT=180000, MAX_AGE=600000, KEEP=60;
+const MINT=/^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const queue=[], creators=new Map(), symbols=new Map();
+let results=[], filter="all", seen=0, checked=0, skipped=0, online=false, busy=0, ws, retry;
+try{results=JSON.parse(localStorage.getItem("results"))||[]}catch(e){}
+const $=id=>document.getElementById(id);
+const num=v=>Number.isFinite(+v)?+v:0;
+const money=v=>"$"+Math.round(v).toLocaleString("en-US");
+const bump=(m,k)=>m.set(k,(m.get(k)||0)+1);
+
+function analyse(coin,pairs,rug,devCount,symCount){
+  let score=50; const good=[], bad=[];
+  const add=(p,t)=>{score+=p;(p>0?good:bad).push(t)};
+  const dev=num(coin.initialBuy)/1e9*100;
+  if(dev>10)add(-25,`Dev bought ${dev.toFixed(1)}% at launch (very high)`);
+  else if(dev>5)add(-10,`Dev bought ${dev.toFixed(1)}% at launch`);
+  else add(5,`Dev launch buy is small (${dev.toFixed(1)}%)`);
+  if(devCount>1)add(-20,`Same dev made ${devCount} coins while app was open`);
+  if(symCount>1)add(-10,`Ticker used ${symCount} times (possible copycat)`);
+  const m={mcap:0,volume:0,buys:0,sells:0,change:0};
+  pairs=Array.isArray(pairs)?pairs.filter(Boolean):[];
+  if(pairs.length){
+    const p=pairs.reduce((a,b)=>num(b.volume?.h24)>num(a.volume?.h24)?b:a);
+    m.mcap=num(p.marketCap); m.volume=num(p.volume?.m5);
+    m.buys=num(p.txns?.m5?.buys); m.sells=num(p.txns?.m5?.sells); m.change=num(p.priceChange?.m5);
+    const n=m.buys+m.sells;
+    if(n<20)add(-15,`Very few trades in 5 min (${n})`);
+    else if(m.buys>m.sells*1.3)add(10,`More buys than sells (${m.buys}/${m.sells})`);
+    else if(m.sells>m.buys)add(-10,`More sells than buys (${m.buys}/${m.sells})`);
+    if(m.volume>=10000)add(10,`Strong 5 min volume (${money(m.volume)})`);
+    else if(m.volume<1000)add(-10,`Low 5 min volume (${money(m.volume)})`);
+    if(m.change<=-40)add(-20,`Price down ${Math.round(m.change)}% in 5 min`);
+    else if(m.change>=300)add(-5,`Price already up ${Math.round(m.change)}% (late entry risk)`);
+    if((p.info?.socials?.length||0)+(p.info?.websites?.length||0))add(5,"Has website or social links (not verified)");
+  }
+  const rugOk=Array.isArray(rug?.risks); let danger=false;
+  if(rugOk){
+    for(const r of rug.risks){
+      const level=String(r.level||"").toLowerCase();
+      if(level==="danger"){danger=true;add(-20,"RugCheck DANGER: "+r.name)}
+      else if(level==="warn")add(-7,"RugCheck warning: "+r.name);
+    }
+    if(!rug.risks.length)add(10,"RugCheck lists no risks");
+  }
+  score=Math.max(0,Math.min(100,score));
+  let verdict=score<40?"HIGH RISK":score>=70?"WATCH":"RISKY";
+  if(danger)verdict="HIGH RISK";
+  if(!pairs.length||!rugOk){
+    verdict="UNKNOWN";
+    bad.unshift("Missing: "+[!pairs.length&&"market data",!rugOk&&"RugCheck"].filter(Boolean).join(", "));
+  }
+  return {score,verdict,good,bad,...m};
+}
+
+function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
+function card(r){
+  const c=el("div",undefined,"card"), top=el("div",undefined,"top"), id=el("div");
+  id.append(el("b",r.symbol),el("br"),el("small",`${r.name} · ${r.time}`));
+  top.append(id,el("div",`${r.verdict} ${r.score}`,"badge "+r.verdict.split(" ")[0]));
+  const s=el("div",undefined,"stats");
+  [`Cap ${money(r.mcap)}`,`Vol 5m ${money(r.volume)}`,`Buys/Sells ${r.buys}/${r.sells}`,`5m ${Math.round(r.change)}%`].forEach(t=>s.append(el("span",t)));
+  const d=el("details");d.open=!!r.open;d.ontoggle=()=>r.open=d.open;
+  d.append(el("summary","Why this score"));
+  r.good.forEach(t=>d.append(el("div","+ "+t,"g")));
+  r.bad.forEach(t=>d.append(el("div","- "+t,"b")));
+  d.append(el("small",r.mint));
+  const t=el("button","Track my buy","act");t.onclick=()=>track(r);
+  c.append(top,s,d,t);
+  [["Pump","https://pump.fun/coin/"],["Chart","https://dexscreener.com/solana/"],["Safety","https://rugcheck.xyz/tokens/"]].forEach(([n,u])=>{
+    const a=el("a",n);a.href=u+r.mint;a.target="_blank";a.rel="noopener";c.append(a)});
+  return c;
+}
+let trades=[];
+try{trades=JSON.parse(localStorage.getItem("trades"))||[]}catch(e){}
+const saveTrades=()=>{try{localStorage.setItem("trades",JSON.stringify(trades))}catch(e){}};
+const FEE=0.03;
+function profit(amount,buy,sell,fee){
+  if(!(amount>0&&buy>0&&sell>=0))return null;
+  const back=amount*(1-fee)*(sell/buy)*(1-fee);
+  return {back,gain:back-amount,pct:(back/amount-1)*100};
+}
+function best(pairs){
+  pairs=Array.isArray(pairs)?pairs.filter(Boolean):[];
+  return pairs.length?pairs.reduce((a,b)=>num(b.volume?.h24)>num(a.volume?.h24)?b:a):null;
+}
+function bestPrice(pairs){return num(best(pairs)?.priceUsd)}
+function track(r){
+  if(!(r.price>0))return alert("No live price for this coin yet.");
+  const amount=+prompt("How many dollars did you put in?","20");if(!(amount>0))return;
+  const tp=+prompt("Tell me when profit reaches (%)","50");if(!(tp>0))return;
+  const sl=+prompt("Tell me when loss reaches (%)","30");if(!(sl>0))return;
+  trades.unshift({mint:r.mint,symbol:r.symbol,amount,tp,sl,entry:r.price,price:r.price,updated:Date.now()});
+  saveTrades();show("trades");
+}
+function tradeCard(t,i){
+  const c=el("div",undefined,"card"),p=profit(t.amount,t.entry,t.price,FEE);
+  c.append(el("b",`${t.symbol} · $${t.amount} in`),
+    el("div",`${p.gain>=0?"+":"-"}$${Math.abs(p.gain).toFixed(2)} (${p.pct.toFixed(1)}%)`,"big "+(p.gain>=0?"g":"b")),
+    el("div",`Entry $${t.entry.toPrecision(4)} · Last $${t.price.toPrecision(4)}`));
+  if(p.pct>=t.tp)c.append(el("div",`🎯 Your profit target +${t.tp}% is reached`,"g"));
+  else if(p.pct<=-t.sl)c.append(el("div",`🛑 Your loss limit -${t.sl}% is reached`,"b"));
+  else c.append(el("small",`Target +${t.tp}% · Limit -${t.sl}%`),el("br"));
+  const age=Math.round((Date.now()-t.updated)/1000);
+  c.append(el("small",`Price updated ${age}s ago. Estimate includes 3% cost each side.`));
+  const a=el("a","Open on Pump");a.href="https://pump.fun/coin/"+t.mint;a.target="_blank";a.rel="noopener";
+  const x=el("button","Remove from list","act");x.onclick=()=>{trades.splice(i,1);saveTrades();render()};
+  c.append(el("br"),a,x);return c;
+}
+async function refresh(){
+  if(document.hidden)return;
+  const mints=[...new Set([...trades.map(t=>t.mint),...results.map(r=>r.mint)])];
+  for(let i=0;i<mints.length;i+=30){
+    const data=await getJSON("https://api.dexscreener.com/tokens/v1/solana/"+mints.slice(i,i+30).join(","));
+    if(!Array.isArray(data))continue;
+    for(const m of mints.slice(i,i+30)){
+      const p=best(data.filter(x=>x?.baseToken?.address===m));if(!p)continue;
+      const price=num(p.priceUsd),now=Date.now();
+      trades.filter(t=>t.mint===m&&price>0).forEach(t=>{t.price=price;t.updated=now});
+      results.filter(r=>r.mint===m).forEach(r=>Object.assign(r,{price,fresh:now,mcap:num(p.marketCap),volume:num(p.volume?.m5),buys:num(p.txns?.m5?.buys),sells:num(p.txns?.m5?.sells),change:num(p.priceChange?.m5)}));
+    }
+  }
+  saveTrades();render();
+}
+function show(name){
+  filter=name;
+  for(const id of TABS)$(id).className=id===name?"on":"";
+  $("calcbox").hidden=name!=="calc";$("list").hidden=name==="calc";render();
+}
+function calc(){
+  const p=profit(+$("cAmt").value,+$("cBuy").value,+$("cSell").value,Math.min(Math.max(+$("cFee").value,0),100)/100);
+  $("cOut").textContent=p?`You get back $${p.back.toFixed(2)} · ${p.gain>=0?"profit +":"loss -"}$${Math.abs(p.gain).toFixed(2)} (${p.pct.toFixed(1)}%)`:"Enter numbers above zero.";
+  $("cOut").className="big "+(p&&p.gain>=0?"g":"b");
+}
+function status(){$("status").textContent=`${online?"🟢 Live":"🔴 Offline"} · New ${seen} · Checked ${checked} · Skipped ${skipped}`}
+function render(){
+  let rows=results;
+  if(filter==="watch")rows=results.filter(r=>r.verdict==="WATCH");
+  // pumping: only prices refreshed in the last 2 minutes
+  if(filter==="pump")rows=results.filter(r=>Date.now()-r.fresh<120000&&r.change>0&&r.buys+r.sells>=20).sort((a,b)=>b.change-a.change);
+  const cards=filter==="trades"?trades.map(tradeCard):rows.map(card);
+  $("list").replaceChildren(...(cards.length?cards:[el("p",filter==="trades"?"Tap 'Track my buy' on a coin to add it.":"No results yet.","note")]));
+  status();
+}
+async function getJSON(url){
+  const c=new AbortController(), t=setTimeout(()=>c.abort(),12000);
+  try{const r=await fetch(url,{signal:c.signal});return r.ok?await r.json():null}
+  catch(e){return null}finally{clearTimeout(t)}
+}
+async function check({coin,born}){
+  busy++;
+  try{
+    const [pairs,rug]=await Promise.all([
+      getJSON("https://api.dexscreener.com/token-pairs/v1/solana/"+coin.mint),
+      getJSON(`https://api.rugcheck.xyz/v1/tokens/${coin.mint}/report/summary`)]);
+    results.unshift({mint:coin.mint,symbol:String(coin.symbol||"?"),name:String(coin.name||"?"),
+      time:new Date().toLocaleTimeString(),
+      price:bestPrice(pairs),...analyse(coin,pairs,rug,creators.get(coin.traderPublicKey)||0,symbols.get(String(coin.symbol||"").toUpperCase())||0)});
+    results=results.slice(0,KEEP);checked++;
+    try{localStorage.setItem("results",JSON.stringify(results))}catch(e){}
+    render();
+  }catch(e){console.error(e)}finally{busy--}
+}
+// every 2 seconds check the newest coin that is old enough
+function tick(){
+  const now=Date.now();
+  while(queue.length&&now-queue[0].born>MAX_AGE){queue.shift();skipped++}
+  if(busy<3){
+    for(let i=queue.length-1;i>=0;i--)
+      if(now-queue[i].born>=WAIT){check(queue.splice(i,1)[0]);break}
+  }
+  status();
+}
+function onMessage(raw){
+  let c;try{c=JSON.parse(raw)}catch(e){return}
+  if(c?.txType!=="create"||!MINT.test(c.mint))return;
+  seen++;
+  if(c.traderPublicKey)bump(creators,c.traderPublicKey);
+  bump(symbols,String(c.symbol||"").toUpperCase());
+  queue.push({coin:c,born:Date.now()});
+}
+function connect(){
+  clearTimeout(retry);
+  ws=new WebSocket("wss://pumpportal.fun/api/data");
+  ws.onopen=()=>{online=true;ws.send(JSON.stringify({method:"subscribeNewToken"}));status()};
+  ws.onmessage=e=>onMessage(e.data);
+  ws.onclose=()=>{online=false;status();retry=setTimeout(connect,5000)};
+}
+const TABS=["all","watch","pump","trades","calc"];
+for(const id of TABS)$(id).onclick=()=>show(id);
+for(const id of ["cAmt","cBuy","cSell","cFee"])$(id).oninput=calc;
+calc();setInterval(refresh,30000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&ws.readyState>1)connect()});
+render();connect();setInterval(tick,2000);
+</script></body></html>
